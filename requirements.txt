@@ -1,0 +1,5 @@
+fastapi==0.115.6
+uvicorn==0.34.0
+simple-lama-inpainting==0.1.2
+Pillow==11.1.0
+numpy==1.26.4
