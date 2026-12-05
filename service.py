@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel
-from PIL import Image
+from PIL import Image, ImageFilter, ImageChops
 from simple_lama_inpainting import SimpleLama
 import torch
 torch.set_num_threads(1)
@@ -54,11 +54,22 @@ def process(job_id, payload):
         if mask.size != image.size:
             mask = mask.resize(image.size, Image.Resampling.NEAREST)
         original_size = image.size
-        image.thumbnail((256, 256), Image.Resampling.LANCZOS)
-        mask = mask.resize(image.size, Image.Resampling.NEAREST)
+        # Expand selected object into its cast shadow and soften transition.
+        # Keep original pixels outside the repair region at full resolution.
+        radius = max(13, round(min(original_size) * 0.045))
+        if radius % 2 == 0:
+            radius += 1
+        binary_mask = mask.point(lambda p: 255 if p > 30 else 0)
+        expanded = binary_mask.filter(ImageFilter.MaxFilter(radius))
+        feather = expanded.filter(ImageFilter.GaussianBlur(radius=max(2, radius // 7)))
+        working = image.copy()
+        working.thumbnail((256, 256), Image.Resampling.LANCZOS)
+        working_mask = expanded.resize(working.size, Image.Resampling.NEAREST)
         with torch.inference_mode():
-            output = model(image, mask)
-        output = output.resize(original_size, Image.Resampling.LANCZOS)
+            repaired_small = model(working, working_mask)
+        repaired = repaired_small.resize(original_size, Image.Resampling.LANCZOS)
+        output = Image.composite(repaired, image, feather)
+        print(f'LAMA_REPAIR_DONE size={original_size} working={working.size} shadow_radius={radius}', flush=True)
         buf = io.BytesIO()
         output.save(buf, format="PNG")
         with lock:
