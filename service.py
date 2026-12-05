@@ -9,6 +9,9 @@ from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel
 from PIL import Image
 from simple_lama_inpainting import SimpleLama
+import torch
+torch.set_num_threads(1)
+torch.set_num_interop_threads(1)
 
 app = FastAPI()
 model = None
@@ -43,7 +46,12 @@ def process(job_id, payload):
         mask = Image.open(io.BytesIO(base64.b64decode(payload.mask.split(",")[-1]))).convert("L")
         if mask.size != image.size:
             mask = mask.resize(image.size, Image.Resampling.NEAREST)
-        output = model(image, mask)
+        original_size = image.size
+        image.thumbnail((384, 384), Image.Resampling.LANCZOS)
+        mask = mask.resize(image.size, Image.Resampling.NEAREST)
+        with torch.inference_mode():
+            output = model(image, mask)
+        output = output.resize(original_size, Image.Resampling.LANCZOS)
         buf = io.BytesIO()
         output.save(buf, format="PNG")
         with lock:
