@@ -32,6 +32,13 @@ def check_auth(authorization):
 def startup():
     global model
     model = SimpleLama()
+    # Verify actual inference during startup; health is ready only after this passes.
+    probe_image = Image.new('RGB', (256, 256), (120, 120, 120))
+    probe_mask = Image.new('L', (256, 256), 0)
+    with torch.inference_mode():
+        probe_result = model(probe_image, probe_mask)
+    assert probe_result.size == (256, 256)
+    print('LAMA_INFERENCE_SMOKE_TEST_OK 256x256', flush=True)
 
 @app.get("/health")
 def health(authorization: str | None = Header(default=None)):
@@ -47,7 +54,7 @@ def process(job_id, payload):
         if mask.size != image.size:
             mask = mask.resize(image.size, Image.Resampling.NEAREST)
         original_size = image.size
-        image.thumbnail((384, 384), Image.Resampling.LANCZOS)
+        image.thumbnail((256, 256), Image.Resampling.LANCZOS)
         mask = mask.resize(image.size, Image.Resampling.NEAREST)
         with torch.inference_mode():
             output = model(image, mask)
