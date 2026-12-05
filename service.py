@@ -1,6 +1,10 @@
 import base64
 import io
 import os
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel
 from PIL import Image
@@ -8,6 +12,9 @@ from simple_lama_inpainting import SimpleLama
 
 app = FastAPI()
 model = None
+executor = ThreadPoolExecutor(max_workers=1)
+jobs = {}
+lock = Lock()
 
 class InpaintRequest(BaseModel):
     image: str
@@ -28,11 +35,9 @@ def health(authorization: str | None = Header(default=None)):
     check_auth(authorization)
     return {"ready": model is not None, "stage": "ready" if model else "loading"}
 
-@app.post("/inpaint")
-def inpaint(payload: InpaintRequest, authorization: str | None = Header(default=None)):
-    check_auth(authorization)
-    if model is None:
-        raise HTTPException(status_code=503, detail="Model not loaded")
+def process(job_id, payload):
+    with lock:
+        jobs[job_id]["status"] = "processing"
     try:
         image = Image.open(io.BytesIO(base64.b64decode(payload.image.split(",")[-1]))).convert("RGB")
         mask = Image.open(io.BytesIO(base64.b64decode(payload.mask.split(",")[-1]))).convert("L")
@@ -41,6 +46,45 @@ def inpaint(payload: InpaintRequest, authorization: str | None = Header(default=
         output = model(image, mask)
         buf = io.BytesIO()
         output.save(buf, format="PNG")
-        return {"image": base64.b64encode(buf.getvalue()).decode("ascii")}
+        with lock:
+            jobs[job_id] = {"status": "done", "image": base64.b64encode(buf.getvalue()).decode("ascii"), "updated": time.time()}
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        with lock:
+            jobs[job_id] = {"status": "error", "error": str(exc), "updated": time.time()}
+
+@app.post("/inpaint/start")
+def start(payload: InpaintRequest, authorization: str | None = Header(default=None)):
+    check_auth(authorization)
+    if model is None:
+        raise HTTPException(status_code=503, detail="Model not loaded")
+    job_id = uuid.uuid4().hex
+    with lock:
+        for k in list(jobs):
+            if time.time() - jobs[k].get("updated", time.time()) > 3600:
+                del jobs[k]
+        jobs[job_id] = {"status": "queued", "updated": time.time()}
+    executor.submit(process, job_id, payload)
+    return {"jobId": job_id, "status": "queued"}
+
+@app.get("/inpaint/status/{job_id}")
+def status(job_id: str, authorization: str | None = Header(default=None)):
+    check_auth(authorization)
+    with lock:
+        result = jobs.get(job_id)
+        if result is None:
+            raise HTTPException(status_code=404, detail="Job not found")
+        return result
+
+@app.post("/inpaint")
+def inpaint(payload: InpaintRequest, authorization: str | None = Header(default=None)):
+    check_auth(authorization)
+    if model is None:
+        raise HTTPException(status_code=503, detail="Model not loaded")
+    image = Image.open(io.BytesIO(base64.b64decode(payload.image.split(",")[-1]))).convert("RGB")
+    mask = Image.open(io.BytesIO(base64.b64decode(payload.mask.split(",")[-1]))).convert("L")
+    if mask.size != image.size:
+        mask = mask.resize(image.size, Image.Resampling.NEAREST)
+    output = model(image, mask)
+    buf = io.BytesIO()
+    output.save(buf, format="PNG")
+    return {"image": base64.b64encode(buf.getvalue()).decode("ascii")}
